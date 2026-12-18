@@ -1,0 +1,1162 @@
+import streamlit as st
+import pandas as pd
+import plotly.express as px
+import json
+import os
+from collections import Counter
+from datetime import datetime
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+COWRIE_LOG = "/home/cowrie/my-honeypot/var/log/cowrie/cowrie.json"
+WAZUH_LOG = "/var/ossec/logs/alerts/alerts.json"
+
+DEFAULT_THRESHOLD = 5
+
+st.set_page_config(
+    page_title="Honeypot SOC Dashboard",
+    page_icon="🛡️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# =====================================================
+# CSS - LIGHT BLUE SOC DESIGN
+# =====================================================
+
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+html, body, [class*="css"] {
+    font-family: 'Inter', sans-serif;
+}
+
+.stApp {
+    background: #f3f6fc;
+}
+
+[data-testid="stSidebar"] {
+    background: #ffffff;
+    border-right: 1px solid #e5eaf2;
+}
+
+.block-container {
+    padding-top: 1.5rem;
+    padding-bottom: 2rem;
+    max-width: 1500px;
+}
+
+.main-title {
+    color: #172554;
+    font-size: 30px;
+    font-weight: 800;
+    margin-bottom: 5px;
+}
+
+.subtitle {
+    color: #64748b;
+    font-size: 14px;
+    margin-bottom: 15px;
+}
+
+.section-title {
+    color: #172554;
+    font-size: 20px;
+    font-weight: 750;
+    margin-top: 25px;
+    margin-bottom: 15px;
+}
+
+.metric-card {
+    background: #ffffff;
+    border: 1px solid #e5eaf3;
+    border-radius: 15px;
+    padding: 20px;
+    box-shadow: 0 3px 12px rgba(15,23,42,0.04);
+    min-height: 125px;
+}
+
+.metric-label {
+    color: #64748b;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.metric-value {
+    color: #172554;
+    font-size: 30px;
+    font-weight: 800;
+    margin-top: 12px;
+}
+
+.metric-note {
+    color: #94a3b8;
+    font-size: 11px;
+    margin-top: 5px;
+}
+
+.info-card {
+    background: #ffffff;
+    border: 1px solid #e5eaf2;
+    border-radius: 13px;
+    padding: 18px;
+}
+
+.status-good {
+    background: #dcfce7;
+    color: #166534;
+    border-radius: 10px;
+    padding: 12px;
+    font-weight: 600;
+}
+
+.status-danger {
+    background: #fee2e2;
+    color: #991b1b;
+    border-radius: 10px;
+    padding: 12px;
+    font-weight: 600;
+}
+
+div[data-testid="stMetric"] {
+    background: white;
+    border: 1px solid #e5eaf3;
+    padding: 15px;
+    border-radius: 12px;
+    box-shadow: 0 2px 8px rgba(15,23,42,0.03);
+}
+
+.stButton button {
+    border-radius: 9px;
+    font-weight: 600;
+}
+
+[data-testid="stDataFrame"] {
+    border: 1px solid #e5eaf2;
+    border-radius: 10px;
+}
+
+hr {
+    border-color: #e5eaf2;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# =====================================================
+# READ JSON LOG
+# =====================================================
+
+def read_json_log(path):
+
+    records = []
+
+    if not os.path.exists(path):
+        return [], f"Không tìm thấy file: {path}"
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as file:
+
+            for line in file:
+
+                line = line.strip()
+
+                if not line:
+                    continue
+
+                try:
+                    item = json.loads(line)
+
+                    if isinstance(item, dict):
+                        records.append(item)
+
+                except json.JSONDecodeError:
+                    continue
+
+        return records, None
+
+    except PermissionError:
+        return [], f"Không có quyền đọc file: {path}"
+
+    except Exception as error:
+        return [], str(error)
+
+
+# =====================================================
+# COWRIE ANALYSIS
+# =====================================================
+
+def analyze_cowrie(records):
+
+    failed = []
+    success = []
+    connections = []
+    commands = []
+
+    ip_failures = Counter()
+    ip_connections = Counter()
+    usernames = Counter()
+    events = Counter()
+
+    timeline = []
+
+    for item in records:
+
+        event = item.get("eventid", "unknown")
+        ip = item.get("src_ip", "Unknown")
+        username = item.get("username", "Unknown")
+
+        events[event] += 1
+
+        if event == "cowrie.login.failed":
+
+            failed.append(item)
+            ip_failures[ip] += 1
+            usernames[username] += 1
+
+        elif event == "cowrie.login.success":
+
+            success.append(item)
+            usernames[username] += 1
+
+        elif event == "cowrie.session.connect":
+
+            connections.append(item)
+            ip_connections[ip] += 1
+
+        elif event == "cowrie.command.input":
+
+            commands.append(item)
+
+        timestamp = item.get("timestamp")
+
+        if timestamp:
+
+            timeline.append({
+                "Thời gian": timestamp,
+                "Sự kiện": event
+            })
+
+    return {
+        "failed": failed,
+        "success": success,
+        "connections": connections,
+        "commands": commands,
+        "ip_failures": ip_failures,
+        "ip_connections": ip_connections,
+        "usernames": usernames,
+        "events": events,
+        "timeline": timeline
+    }
+
+
+# =====================================================
+# WAZUH ANALYSIS
+# =====================================================
+
+def extract_wazuh_ip(item):
+
+    data = item.get("data") or {}
+
+    if not isinstance(data, dict):
+        data = {}
+
+    ip = (
+        data.get("srcip")
+        or data.get("src_ip")
+        or data.get("src_ip_address")
+    )
+
+    if ip:
+        return ip
+
+    # Một số sự kiện lưu thông tin trong full_log
+    full_log = item.get("full_log", "")
+
+    if isinstance(full_log, str):
+
+        try:
+            parsed = json.loads(full_log)
+
+            if isinstance(parsed, dict):
+                return (
+                    parsed.get("src_ip")
+                    or parsed.get("srcip")
+                    or "Unknown"
+                )
+
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    return "Unknown"
+
+
+def analyze_wazuh(records):
+
+    alerts = []
+
+    for item in records:
+
+        rule = item.get("rule") or {}
+        agent = item.get("agent") or {}
+
+        if not isinstance(rule, dict):
+            rule = {}
+
+        if not isinstance(agent, dict):
+            agent = {}
+
+        alerts.append({
+
+            "Thời gian": item.get("timestamp", ""),
+            "Rule ID": str(rule.get("id", "")),
+            "Mức độ": rule.get("level", 0),
+            "Mô tả": rule.get("description", ""),
+            "Agent": agent.get("name", ""),
+            "IP nguồn": extract_wazuh_ip(item)
+
+        })
+
+    return alerts
+
+
+# =====================================================
+# DATAFRAME HELPERS
+# =====================================================
+
+def safe_dataframe(data):
+
+    if not data:
+        return pd.DataFrame()
+
+    return pd.DataFrame(data)
+
+
+def sort_by_time(df):
+
+    if df.empty or "Thời gian" not in df.columns:
+        return df
+
+    return df.sort_values(
+        "Thời gian",
+        ascending=False,
+        na_position="last"
+    )
+
+
+# =====================================================
+# SIDEBAR
+# =====================================================
+
+with st.sidebar:
+
+    st.markdown("## 🛡️ HONEYPOT SOC")
+    st.caption("Security Monitoring Center")
+
+    st.divider()
+
+    page = st.radio(
+        "ĐIỀU HƯỚNG",
+        [
+            "Tổng quan",
+            "Phân tích tấn công",
+            "Lịch sử đăng nhập",
+            "Command Monitoring",
+            "Wazuh Alerts",
+            "Hệ thống"
+        ]
+    )
+
+    st.divider()
+
+    st.markdown("### ⚙️ Cấu hình")
+    threshold = st.number_input(
+        "Ngưỡng Brute Force",
+        min_value=2,
+        max_value=100,
+        value=DEFAULT_THRESHOLD
+    )
+
+    if st.button("🔄 Làm mới dữ liệu", width="stretch"):
+        st.cache_data.clear()
+        st.rerun()
+
+    st.divider()
+
+    st.markdown("### 📡 Giám sát")
+
+    st.caption("Cowrie SSH Honeypot")
+    st.caption("Wazuh Security Manager")
+    st.caption("Python Threat Analysis")
+
+    st.divider()
+
+    st.caption("Linux Honeypot Project")
+
+
+# =====================================================
+# MAIN DASHBOARD
+# AUTO REFRESH EVERY 10 SECONDS
+# =====================================================
+
+@st.fragment(run_every="10s")
+def render_dashboard(selected_page, selected_threshold):
+
+    # Load latest data
+    cowrie_records, cowrie_error = read_json_log(COWRIE_LOG)
+    wazuh_records, wazuh_error = read_json_log(WAZUH_LOG)
+
+    data = analyze_cowrie(cowrie_records)
+    wazuh_data = analyze_wazuh(wazuh_records)
+
+    total_failed = len(data["failed"])
+    total_success = len(data["success"])
+    total_connections = len(data["connections"])
+    total_commands = len(data["commands"])
+
+    # Thống kê cảnh báo theo Rule ID của Wazuh
+    wazuh_rule_counts = Counter(
+        str(alert.get("Rule ID", ""))
+        for alert in wazuh_data
+    )
+
+    wazuh_failed_count = wazuh_rule_counts.get("100501", 0)
+    wazuh_success_count = wazuh_rule_counts.get("100502", 0)
+    wazuh_bruteforce_count = wazuh_rule_counts.get("100503", 0)
+
+    unique_ips = len(data["ip_connections"])
+
+    suspicious_ips = {
+        ip: count
+        for ip, count in data["ip_failures"].items()
+        if count >= selected_threshold
+    }
+
+    # HEADER
+    st.markdown(
+        '<div class="main-title">🛡️ Honeypot Security Dashboard</div>',
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        '<div class="subtitle">'
+        'Giám sát và phân tích hoạt động tấn công SSH'
+        '</div>',
+        unsafe_allow_html=True
+    )
+
+    current_time = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+
+    st.caption(
+        f"🟢 Hệ thống giám sát đang hoạt động | "
+        f"Cập nhật: {current_time} | "
+        f"Tự động làm mới: 10 giây"
+    )
+
+    if cowrie_error:
+        st.error("Cowrie: " + cowrie_error)
+
+    if wazuh_error:
+        st.warning("Wazuh: " + wazuh_error)
+
+    # =================================================
+    # OVERVIEW
+    # =================================================
+
+    if selected_page == "Tổng quan":
+
+        st.markdown(
+            '<div class="section-title">📊 Tổng quan hệ thống</div>',
+            unsafe_allow_html=True
+        )
+
+        cols = st.columns(5)
+
+        metrics = [
+            ("🌐 TỔNG KẾT NỐI", total_connections),
+            ("🔴 LOGIN THẤT BẠI", total_failed),
+            ("🟢 LOGIN THÀNH CÔNG", total_success),
+            ("⌨️ LỆNH ATTACKER", total_commands),
+            ("🚨 WAZUH BRUTE FORCE", wazuh_bruteforce_count)
+        ]
+
+        for col, (label, value) in zip(cols, metrics):
+
+            with col:
+
+                st.markdown(f"""
+                <div class="metric-card">
+                    <div class="metric-label">{label}</div>
+                    <div class="metric-value">{value:,}</div>
+                    <div class="metric-note">Dữ liệu Cowrie Honeypot</div>
+                </div>
+                """, unsafe_allow_html=True)
+
+        st.markdown(
+            '<div class="section-title">🚨 Trạng thái an ninh</div>',
+            unsafe_allow_html=True
+        )
+
+        c1, c2, c3, c4 = st.columns(4)
+
+        c1.metric("IP đã kết nối", unique_ips)
+        c2.metric("IP nghi vấn Brute Force (Python)", len(suspicious_ips))
+        c3.metric("Tổng Wazuh Alerts", len(wazuh_data))
+        c4.metric("Wazuh Brute Force (100503)", wazuh_bruteforce_count)
+
+        if suspicious_ips:
+
+            st.error("⚠️ PHÁT HIỆN DẤU HIỆU SSH BRUTE FORCE")
+
+            attack_df = pd.DataFrame([
+                {
+                    "IP nguồn": ip,
+                    "Số lần thất bại": count,
+                    "Trạng thái": "NGHI VẤN BRUTE FORCE"
+                }
+                for ip, count in suspicious_ips.items()
+            ])
+
+            st.dataframe(
+                attack_df,
+                width="stretch",
+                hide_index=True
+            )
+
+        else:
+
+            st.success("Chưa có IP vượt ngưỡng Brute Force.")
+
+        # EVENT DISTRIBUTION
+        st.markdown(
+            '<div class="section-title">📈 Phân bố sự kiện Cowrie</div>',
+            unsafe_allow_html=True
+        )
+
+        if data["events"]:
+
+            event_df = pd.DataFrame(
+                data["events"].most_common(),
+                columns=["Sự kiện", "Số lượng"]
+            )
+
+            chart_col1, chart_col2 = st.columns(2)
+
+            with chart_col1:
+
+                fig = px.pie(
+                    event_df,
+                    names="Sự kiện",
+                    values="Số lượng",
+                    hole=0.48,
+                    title="Tỷ lệ các sự kiện",
+                    template="plotly_white"
+                )
+
+                st.plotly_chart(fig, width="stretch")
+
+            with chart_col2:
+
+                fig = px.bar(
+                    event_df,
+                    x="Sự kiện",
+                    y="Số lượng",
+                    title="Số lượng sự kiện",
+                    template="plotly_white"
+                )
+
+                fig.update_layout(
+                    xaxis_title="Loại sự kiện",
+                    yaxis_title="Số lượng"
+                )
+
+                st.plotly_chart(fig, width="stretch")
+
+        else:
+
+            st.info("Chưa có dữ liệu sự kiện Cowrie.")
+
+        # TOP IP
+        st.markdown(
+            '<div class="section-title">🌐 Top IP kết nối</div>',
+            unsafe_allow_html=True
+        )
+
+        if data["ip_connections"]:
+
+            ip_df = pd.DataFrame(
+                data["ip_connections"].most_common(10),
+                columns=["IP nguồn", "Số kết nối"]
+            )
+
+            fig = px.bar(
+                ip_df,
+                x="IP nguồn",
+                y="Số kết nối",
+                template="plotly_white",
+                title="Top 10 IP có số kết nối cao"
+            )
+
+            st.plotly_chart(fig, width="stretch")
+
+        else:
+
+            st.info("Chưa có dữ liệu IP.")
+
+        # =================================================
+        # ATTACK TIMELINE
+        # =================================================
+
+        st.markdown(
+            '<div class="section-title">📈 Diễn biến đăng nhập thất bại</div>',
+            unsafe_allow_html=True
+        )
+
+        if data["failed"]:
+
+            failed_timeline = pd.DataFrame([
+                {
+                    "Thời gian": item.get("timestamp"),
+                    "IP nguồn": item.get("src_ip", "Unknown")
+                }
+                for item in data["failed"]
+            ])
+
+            failed_timeline["Thời gian"] = pd.to_datetime(
+                failed_timeline["Thời gian"],
+                errors="coerce",
+                utc=True
+            )
+
+            failed_timeline = failed_timeline.dropna(
+                subset=["Thời gian"]
+            )
+
+            if not failed_timeline.empty:
+
+                failed_timeline["Khung thời gian"] = (
+                    failed_timeline["Thời gian"].dt.floor("5min")
+                )
+
+                trend_df = (
+                    failed_timeline.groupby("Khung thời gian")
+                    .size()
+                    .reset_index(name="Số lần thất bại")
+                )
+
+                fig = px.line(
+                    trend_df,
+                    x="Khung thời gian",
+                    y="Số lần thất bại",
+                    markers=True,
+                    title="Số lần đăng nhập SSH thất bại theo từng 5 phút",
+                    template="plotly_white"
+                )
+
+                st.plotly_chart(
+                    fig,
+                    width="stretch"
+                )
+
+        else:
+
+            st.info("Chưa có dữ liệu đăng nhập thất bại để vẽ biểu đồ.")
+
+        # =================================================
+        # TOP FAILED ATTACKER IP
+        # =================================================
+
+        st.markdown(
+            '<div class="section-title">🎯 Top IP đăng nhập thất bại</div>',
+            unsafe_allow_html=True
+        )
+
+        if data["ip_failures"]:
+
+            failed_ip_df = pd.DataFrame(
+                data["ip_failures"].most_common(10),
+                columns=["IP nguồn", "Số lần thất bại"]
+            )
+
+            fig = px.bar(
+                failed_ip_df,
+                x="IP nguồn",
+                y="Số lần thất bại",
+                text="Số lần thất bại",
+                title="Top 10 IP có số lần đăng nhập SSH thất bại cao nhất",
+                template="plotly_white"
+            )
+
+            st.plotly_chart(
+                fig,
+                width="stretch"
+            )
+
+            st.dataframe(
+                failed_ip_df,
+                width="stretch",
+                hide_index=True
+            )
+
+        else:
+
+            st.info("Chưa ghi nhận IP đăng nhập thất bại.")
+
+    # =================================================
+    # ATTACK ANALYSIS
+    # =================================================
+
+    elif selected_page == "Phân tích tấn công":
+
+        st.markdown(
+            '<div class="section-title">🚨 Phân tích tấn công SSH</div>',
+            unsafe_allow_html=True
+        )
+
+        st.write(
+            f"Ngưỡng phát hiện: **{selected_threshold} lần thất bại/IP**"
+        )
+
+        suspicious = {
+            ip: count
+            for ip, count in data["ip_failures"].items()
+            if count >= selected_threshold
+        }
+
+        if suspicious:
+
+            st.error(
+                f"Phát hiện {len(suspicious)} IP có dấu hiệu Brute Force."
+            )
+
+            attack_df = pd.DataFrame([
+                {
+                    "IP nguồn": ip,
+                    "Số lần thất bại": count,
+                    "Trạng thái": "NGHI VẤN BRUTE FORCE"
+                }
+                for ip, count in suspicious.items()
+            ])
+
+            st.dataframe(
+                attack_df,
+                width="stretch",
+                hide_index=True
+            )
+
+            fig = px.bar(
+                attack_df,
+                x="IP nguồn",
+                y="Số lần thất bại",
+                color="Trạng thái",
+                title="Thống kê IP nghi vấn Brute Force",
+                template="plotly_white"
+            )
+
+            st.plotly_chart(fig, width="stretch")
+
+        else:
+
+            st.success("Không có IP vượt ngưỡng phát hiện.")
+
+        st.markdown("### 👤 Tài khoản bị thử đăng nhập")
+
+        if data["usernames"]:
+
+            user_df = pd.DataFrame(
+                data["usernames"].most_common(15),
+                columns=["Username", "Số lượt"]
+            )
+
+            st.dataframe(
+                user_df,
+                width="stretch",
+                hide_index=True
+            )
+
+        else:
+
+            st.info("Chưa có dữ liệu username.")
+
+        st.markdown("### 🔴 Thống kê đăng nhập thất bại")
+
+        if data["ip_failures"]:
+
+            failure_df = pd.DataFrame(
+                data["ip_failures"].most_common(15),
+                columns=["IP nguồn", "Số lần thất bại"]
+            )
+
+            st.dataframe(
+                failure_df,
+                width="stretch",
+                hide_index=True
+            )
+
+    # =================================================
+    # LOGIN HISTORY
+    # =================================================
+
+    elif selected_page == "Lịch sử đăng nhập":
+
+        st.markdown(
+            '<div class="section-title">🔐 Lịch sử đăng nhập SSH</div>',
+            unsafe_allow_html=True
+        )
+
+        login_records = []
+
+        for item in data["failed"] + data["success"]:
+
+            login_records.append({
+
+                "Thời gian": item.get("timestamp", ""),
+                "IP nguồn": item.get("src_ip", ""),
+                "Username": item.get("username", ""),
+
+                # Không hiển thị hoặc xuất mật khẩu
+                "Trạng thái": (
+                    "Thất bại"
+                    if item.get("eventid") == "cowrie.login.failed"
+                    else "Thành công"
+                )
+
+            })
+
+        if login_records:
+
+            login_df = safe_dataframe(login_records)
+            login_df = sort_by_time(login_df)
+
+            selected = st.selectbox(
+                "Lọc trạng thái",
+                ["Tất cả", "Thất bại", "Thành công"]
+            )
+
+            if selected != "Tất cả":
+
+                login_df = login_df[
+                    login_df["Trạng thái"] == selected
+                ]
+
+            st.dataframe(
+                login_df,
+                width="stretch",
+                hide_index=True
+            )
+
+            st.download_button(
+                "⬇️ Xuất CSV",
+                login_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name="login_history.csv",
+                mime="text/csv"
+            )
+
+        else:
+
+            st.info("Chưa có lịch sử đăng nhập.")
+
+    # =================================================
+    # COMMAND MONITORING
+    # =================================================
+
+    elif selected_page == "Command Monitoring":
+
+        st.markdown(
+            '<div class="section-title">⌨️ Attacker Command Monitoring</div>',
+            unsafe_allow_html=True
+        )
+
+        command_records = []
+
+        for item in data["commands"]:
+
+            command = (
+                item.get("input")
+                or item.get("command")
+                or item.get("cmd")
+                or ""
+            )
+
+            command_records.append({
+                "Thời gian": item.get("timestamp", ""),
+                "IP nguồn": item.get("src_ip", "Unknown"),
+                "Session": item.get("session", "Unknown"),
+                "Command": command
+            })
+
+        command_records = [
+            item for item in command_records
+            if item["Command"]
+        ]
+
+        if command_records:
+
+            command_df = safe_dataframe(command_records)
+            command_df = sort_by_time(command_df)
+
+            c1, c2, c3 = st.columns(3)
+
+            c1.metric("Tổng lệnh", len(command_df))
+            c2.metric(
+                "IP thực hiện",
+                command_df["IP nguồn"].nunique()
+            )
+            c3.metric(
+                "Session",
+                command_df["Session"].nunique()
+            )
+
+            st.markdown("### 📋 Lịch sử lệnh attacker")
+
+            st.dataframe(
+                command_df,
+                width="stretch",
+                hide_index=True
+            )
+
+            st.download_button(
+                "⬇️ Xuất Command CSV",
+                command_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name="attacker_commands.csv",
+                mime="text/csv"
+            )
+
+        else:
+
+            st.warning(
+                "Chưa có lệnh hợp lệ được ghi nhận từ Cowrie."
+            )
+            st.info("Chưa ghi nhận lệnh từ attacker.")
+
+    # =================================================
+    # WAZUH ALERTS
+    # =================================================
+
+    elif selected_page == "Wazuh Alerts":
+
+        st.markdown(
+            '<div class="section-title">🛡️ Wazuh Security Alerts</div>',
+            unsafe_allow_html=True
+        )
+
+        st.metric("Tổng cảnh báo Wazuh", len(wazuh_data))
+
+        if wazuh_data:
+
+            wazuh_df = safe_dataframe(wazuh_data)
+            wazuh_df = sort_by_time(wazuh_df)
+
+            # Rule counters
+            rule_counts = wazuh_df["Rule ID"].value_counts()
+
+            c1, c2, c3 = st.columns(3)
+
+            c1.metric(
+                "Rule 100501 - Login Failed",
+                int(rule_counts.get("100501", 0))
+            )
+
+            c2.metric(
+                "Rule 100502 - Login Success",
+                int(rule_counts.get("100502", 0))
+            )
+
+            c3.metric(
+                "Rule 100503 - Brute Force",
+                int(rule_counts.get("100503", 0))
+            )
+
+            st.markdown("### 🚨 Cảnh báo mức độ cao")
+
+            high_alerts = wazuh_df[
+                pd.to_numeric(
+                    wazuh_df["Mức độ"],
+                    errors="coerce"
+                ).fillna(0) >= 10
+            ]
+
+            if not high_alerts.empty:
+
+                st.error(
+                    f"Phát hiện {len(high_alerts)} cảnh báo mức độ cao."
+                )
+
+                st.dataframe(
+                    high_alerts,
+                    width="stretch",
+                    hide_index=True
+                )
+
+            else:
+
+                st.success("Không có cảnh báo mức độ cao.")
+
+            st.markdown("### 📋 Danh sách cảnh báo")
+
+            st.dataframe(
+                wazuh_df,
+                width="stretch",
+                hide_index=True
+            )
+
+            # Rule chart
+            chart_col1, chart_col2 = st.columns(2)
+
+            with chart_col1:
+
+                rule_df = (
+                    wazuh_df["Rule ID"]
+                    .value_counts()
+                    .reset_index()
+                )
+
+                rule_df.columns = ["Rule ID", "Số cảnh báo"]
+
+                fig = px.bar(
+                    rule_df,
+                    x="Rule ID",
+                    y="Số cảnh báo",
+                    title="Số lượng cảnh báo theo Rule",
+                    template="plotly_white"
+                )
+
+                st.plotly_chart(fig, width="stretch")
+
+            with chart_col2:
+
+                levels = pd.to_numeric(
+                    wazuh_df["Mức độ"],
+                    errors="coerce"
+                ).dropna()
+
+                if not levels.empty:
+
+                    level_df = (
+                        levels.value_counts()
+                        .sort_index()
+                        .reset_index()
+                    )
+
+                    level_df.columns = ["Mức độ", "Số cảnh báo"]
+
+                    fig = px.pie(
+                        level_df,
+                        names="Mức độ",
+                        values="Số cảnh báo",
+                        hole=0.5,
+                        title="Phân bố mức độ cảnh báo",
+                        template="plotly_white"
+                    )
+
+                    st.plotly_chart(fig, width="stretch")
+
+            st.download_button(
+                "⬇️ Xuất Wazuh Alerts CSV",
+                wazuh_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name="wazuh_alerts.csv",
+                mime="text/csv"
+            )
+
+        else:
+
+            st.warning(
+                "Chưa có cảnh báo Wazuh. "
+                "Kiểm tra alerts.json và quyền truy cập."
+            )
+
+    # =================================================
+    # SYSTEM INFORMATION
+    # =================================================
+
+    elif selected_page == "Hệ thống":
+
+        st.markdown(
+            '<div class="section-title">⚙️ Trạng thái hệ thống</div>',
+            unsafe_allow_html=True
+        )
+
+        st.markdown("### 🐝 Cowrie Honeypot")
+
+        st.code(COWRIE_LOG)
+
+        if cowrie_error:
+
+            st.error(cowrie_error)
+
+        else:
+
+            st.success("Đọc được dữ liệu Cowrie.")
+
+        st.metric(
+            "Tổng bản ghi Cowrie",
+            len(cowrie_records)
+        )
+
+        st.divider()
+
+        st.markdown("### 🛡️ Wazuh Manager")
+
+        st.code(WAZUH_LOG)
+
+        if wazuh_error:
+
+            st.error(wazuh_error)
+
+        else:
+
+            st.success("Đọc được dữ liệu Wazuh.")
+
+        st.metric(
+            "Tổng bản ghi Wazuh",
+            len(wazuh_records)
+        )
+
+        st.divider()
+
+        st.markdown("### 📦 Công nghệ sử dụng")
+
+        tech_col1, tech_col2 = st.columns(2)
+
+        with tech_col1:
+
+            st.write("**Operating System:** Ubuntu Linux")
+            st.write("**Honeypot:** Cowrie SSH Honeypot")
+            st.write("**Security Monitoring:** Wazuh")
+
+        with tech_col2:
+
+            st.write("**Data Analysis:** Python")
+            st.write("**Dashboard:** Streamlit")
+            st.write("**Visualization:** Plotly")
+
+        st.divider()
+
+        st.markdown("### 📊 Dữ liệu hiện tại")
+
+        system_df = pd.DataFrame([
+            {"Thành phần": "Cowrie", "Bản ghi": len(cowrie_records)},
+            {"Thành phần": "Wazuh", "Bản ghi": len(wazuh_records)},
+            {"Thành phần": "SSH Failed", "Bản ghi": total_failed},
+            {"Thành phần": "SSH Success", "Bản ghi": total_success},
+            {"Thành phần": "Commands", "Bản ghi": total_commands}
+        ])
+
+        st.dataframe(
+            system_df,
+            width="stretch",
+            hide_index=True
+        )
+
+        st.caption("Honeypot Security Monitoring Project")
+
+
+# =====================================================
+# RUN DASHBOARD
+# =====================================================
+
+render_dashboard(page, threshold)
+
